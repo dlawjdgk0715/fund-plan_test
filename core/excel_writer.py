@@ -435,15 +435,38 @@ def build_workbook(actual_txns, plan_txns, actual_result: Result,
     # 실적월 기초잔고 = 유동 + 운용 (전월말 실제 잔고)
     open_krw_total = opening_liq_krw + opening_inv_krw
     open_usd_total = opening_liq_usd + opening_inv_usd
-    _fill_annual_actual(wb, actual_result, plan_result, actual_month, plan_month, warnings,
-                        open_total=open_krw_total)
+    # 🔴 연말 처리 (2026-11) — 12월 실적이면 계획월은 **다음 해 1월** 입니다.
+    #    연간·자금실적 시트는 '올해' 표라 1~12월 칸밖에 없습니다. 그대로 쓰면
+    #    1월 계획이 **올해 1월 실적 자리를 덮어씁니다.** 그래서 연말에는
+    #    계획월을 이 두 시트에 쓰지 않습니다(값은 DB 에 다음 해로 저장됩니다).
+    plan_next_year = plan_month < actual_month
+    _plan_for_year = None if plan_next_year else plan_result
+    _fill_annual_actual(wb, actual_result, _plan_for_year, actual_month, plan_month,
+                        warnings, open_total=open_krw_total)
     # 5-a) 지난 달들을 먼저 복원합니다 (템플릿이 몇 월 파일이든 상관없게).
     #      이 단계가 없으면 템플릿에 값이 없는 달(예: 8·9월)이 빈칸으로 남습니다.
-    _restore_annual_history(wb, annual_history or {}, warnings,
-                            skip={actual_month, plan_month})
+    #    거래가 0건인 달은 **복원 대상으로 넘깁니다.** 자료를 안 올린 채 산출하면
+    #    그 달 칸이 0 으로 찍혀서, 쌓아 둔 값이 보고서에서 사라져 보입니다.
+    _skip = set()
+    if actual_txns:
+        _skip.add(actual_month)
+    if plan_txns and not plan_next_year:
+        _skip.add(plan_month)
+    _restore_annual_history(wb, annual_history or {}, warnings, skip=_skip)
     _fill_annual_sheet(wb, actual_result, actual_month, warnings,
-                       opening=(open_krw_total, open_usd_total))
-    _fill_annual_sheet(wb, plan_result, plan_month, warnings)
+                       opening=(open_krw_total, open_usd_total),
+                       values=bool(actual_txns))
+    if not actual_txns:
+        warnings.append(f"{actual_month}월 거래가 없어 연간 시트의 그 달은 "
+                        "지난번 값을 그대로 둡니다.")
+    if plan_next_year:
+        warnings.append(
+            f"{plan_month}월 계획은 **다음 해**라서 연간·자금실적 시트에는 넣지 "
+            "않았습니다(올해 1월 실적을 덮어쓰지 않도록). 요약1·요약2·"
+            "유동자금세부에는 평소대로 들어갑니다.")
+    else:
+        _fill_annual_sheet(wb, plan_result, plan_month, warnings,
+                           values=bool(plan_txns))
     _fix_annual_total_formulas(wb, warnings)
     _warn_empty_annual_months(wb, actual_month, plan_month, warnings)
 
@@ -1003,7 +1026,8 @@ def _fill_annual_actual(wb, actual_result: Result, plan_result: Result | None,
 
 
 def _fill_annual_sheet(wb, result: Result, month: int, warnings,
-                       opening: tuple[float, float] | None = None):
+                       opening: tuple[float, float] | None = None,
+                       values: bool = True):
     """연간 시트의 해당 월 컬럼(원화/외화)에 leaf 값을 채웁니다.
     소계·기초잔고 이월 행은 원본 수식이 알아서 재계산하도록 건드리지 않습니다."""
     if SRC_ANNUAL not in wb.sheetnames:
@@ -1022,6 +1046,8 @@ def _fill_annual_sheet(wb, result: Result, month: int, warnings,
             ws[f"{krw_col}{base}"] = opening[0]
             ws[f"{usd_col}{base}"] = opening[1]
 
+    if not values:          # 거래가 없는 달 — 쌓아 둔 값을 0 으로 덮지 않습니다
+        return
     krw_vals, usd_vals = annual_values(result)
     for key, row in ANNUAL_LEAF_ROW.items():
         ws[f"{krw_col}{row}"] = krw_vals[key]

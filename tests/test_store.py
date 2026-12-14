@@ -249,4 +249,99 @@ for _f in ("core/gitstore.py", "core/outputs.py"):
 ok("저장·산출 시각 표시가 모두 한국 시간으로 통일됨")
 
 
+
+# ── 10. 연말(12월 실적 + 1월 계획) — 1월 실적을 덮지 않는지 ──────
+import inspect                                                     # noqa: E402
+
+from core import excel_writer as _ew                                # noqa: E402
+
+_bw = inspect.getsource(_ew.build_workbook)
+assert "plan_next_year = plan_month < actual_month" in _bw, \
+    "연말 판정(계획월이 다음 해인지)이 없습니다"
+assert "_plan_for_year = None if plan_next_year else plan_result" in _bw, \
+    "연말에 자금실적 시트의 계획월 기입을 막는 처리가 없습니다"
+assert "if plan_txns and not plan_next_year:" in _bw, \
+    "연말에는 올해 1월을 복원 대상에서 빼면 안 됩니다"
+assert "if actual_txns:" in _bw and "_skip.add(actual_month)" in _bw, \
+    "거래가 없는 달은 복원 대상으로 넘겨야 합니다"
+assert "values=bool(actual_txns)" in _bw, \
+    "거래가 없으면 연간 시트에 0 을 쓰지 않아야 합니다"
+assert "if plan_next_year:" in _bw and "_fill_annual_sheet(wb, plan_result, plan_month" in _bw
+ok("연말 12월 작업 — 다음 해 1월 계획이 올해 1월 실적을 덮지 않음")
+
+# 연간 시트에서 실제로 1월이 보존되는지 (복원 + 계획월 기입 금지)
+wb4 = openpyxl.Workbook()
+ws4 = wb4.create_sheet(SRC_ANNUAL)
+_hist = {m: {"krw": {k: float(m) for k in ANNUAL_LEAF_ROW},
+             "usd": {k: 0.0 for k in ANNUAL_LEAF_ROW}, "kind": "actual"}
+         for m in range(1, 13)}
+_restore_annual_history(wb4, _hist, [], skip={12})      # 연말: 12월만 제외
+_c1 = CI(ANNUAL_SHEET_COL[1])
+assert ws4.cell(row=9, column=_c1).value == 1.0, \
+    f"1월 실적이 복원되지 않았습니다: {ws4.cell(row=9, column=_c1).value}"
+ok("연말에도 1월 실적이 그대로 복원됨")
+
+# ── 11. 빈 칸(NaN) 저장 사고 — 2026-12 ──────────────────────────
+# 증상: 3번 화면 표에서 새 줄을 추가하고 금액을 비우면 3·4번 화면이
+#       TypeError 로 통째로 안 열렸다. 부서는 "nan" 으로 찍혔다.
+# 원인: 판다스 NaN 은 파이썬에서 **참** → `값 or 0` 통과 → SQLite 가 NULL 저장.
+import sqlite3 as _sq                                              # noqa: E402
+
+from core.config import DB_PATH as _DB                             # noqa: E402
+from core.data_store import (Txn, clean_num, dept_counts,          # noqa: E402
+                             load_transactions, save_transactions)
+
+_nan = float("nan")
+assert (_nan or 0) != (_nan or 0), "전제 확인: NaN 은 참이라 `or 0` 을 통과한다"
+for _v, _want in ((None, 0.0), (_nan, 0.0), ("", 0.0), ("nan", 0.0),
+                  ("1,234", 1234.0), (5, 5.0), ("3.5", 3.5), ("abc", 0.0)):
+    assert clean_num(_v) == _want, f"clean_num({_v!r}) → {clean_num(_v)}"
+ok("빈 칸·NaN·글자 금액을 0 으로 정리 (clean_num)")
+
+# 예전 버전이 저장해 둔 '망가진 줄' 을 그대로 재현
+_c = _sq.connect(_DB)
+_c.execute(
+    "INSERT INTO transactions (period,kind,dept,txn_date,counterpart,memo,tag,"
+    "currency,amount_in,amount_out,source,excluded) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+    ("2099-11", "plan", str(_nan), "", "테스트", "신규 지출", "기타지출",
+     "KRW", _nan, _nan, "manual", 0))
+_c.commit()
+assert _c.execute("SELECT amount_in FROM transactions WHERE period='2099-11'"
+                  ).fetchone()[0] is None, "전제 확인: SQLite 는 NaN 을 NULL 로 담는다"
+_c.close()
+
+_t = load_transactions("2099-11", "plan")[0]
+assert _t.amount == 0.0 and _t.direction == "out", "예전엔 여기서 TypeError 였습니다"
+assert _t.dept == "", f'부서에 "nan" 이 남았습니다: {_t.dept!r}'
+assert round(_t.amount, 2) == 0.0
+ok("NULL 금액·\"nan\" 부서가 든 줄을 읽어도 화면이 안 깨짐")
+
+init_db()                                    # 수리 한 번
+_c = _sq.connect(_DB)
+_row = _c.execute("SELECT dept, amount_in, amount_out FROM transactions "
+                  "WHERE period='2099-11'").fetchone()
+_c.close()
+assert _row == ("", 0.0, 0.0), f"DB 수리가 안 됐습니다: {_row}"
+ok("이미 저장된 망가진 줄을 시작할 때 한 번 바로잡음 (_repair_txns)")
+
+assert "nan" not in dept_counts("2099-11", "plan")
+ok('부서 집계에 "nan" 이 안 나옴')
+
+save_transactions([Txn(period="2099-12", kind="plan", dept=_nan, memo=_nan,
+                       counterpart="거래처", tag="기타지출",
+                       amount_in=_nan, amount_out=_nan)])
+_n = load_transactions("2099-12", "plan")[0]
+assert _n.amount_in == 0.0 and _n.amount_out == 0.0 and _n.dept == "" and _n.memo == ""
+ok("새로 저장할 때도 NaN 이 DB 에 안 들어감")
+
+_src = (ROOT / "app" / "pages" / "3_Manage_Data.py").read_text(encoding="utf-8")
+assert "float(r.get(" not in _src and "str(r.get(" not in _src, \
+    "3번 화면에 NaN 을 그대로 통과시키는 `float(... or 0)` 이 남아 있습니다"
+assert "clean_num(r.get(\"입금\"))" in _src and "clean_text(r.get(\"부서\"))" in _src
+ok("3번 화면 저장 경로가 clean_num/clean_text 를 씀 (정적 검사)")
+
+assert "n_skip" in _src and "유령 거래" in _src
+ok("완전히 빈 줄은 저장하지 않고 건너뜀")
+
+
 print(f"\n총 {n_ok}개 항목 통과")

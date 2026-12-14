@@ -10,6 +10,29 @@ from typing import Any
 from core.config import DB_PATH, SCHEMA_PATH
 
 
+# ── 빈 칸 다루기 (2026-12) ────────────────────────────────────────
+# 편집표(st.data_editor)에서 금액 칸을 **비우면** 판다스가 `NaN` 을 돌려줍니다.
+# 파이썬에서 **NaN 은 참(truthy)** 이라 `float(값 or 0)` 을 그대로 통과하고,
+# SQLite 는 NaN 을 저장할 수 없어 **NULL** 로 집어넣습니다.
+# 그 뒤 `None > 0` 에서 TypeError 가 나면서 3·4번 화면이 통째로 안 열렸습니다.
+# (글자 칸은 같은 이유로 "nan" 이라는 글자가 돼서 부서명에 찍혔습니다)
+def clean_num(v, default: float = 0.0) -> float:
+    """금액 칸을 숫자로 정리합니다. 비었거나 NaN·None·글자면 기본값(0)."""
+    if v is None:
+        return default
+    if isinstance(v, bool):
+        return float(v)
+    if isinstance(v, (int, float)):
+        return default if v != v else float(v)      # v != v  → NaN
+    s = str(v).strip().replace(",", "")
+    if not s or s.lower() in ("nan", "none", "<na>", "nat"):
+        return default
+    try:
+        return float(s)
+    except ValueError:
+        return default
+
+
 # ── 연결 ──────────────────────────────────────────────────────────
 # 저장한 내용을 깃허브(영구 저장소)에도 올립니다.
 # Streamlit Cloud 는 다시 띄울 때 디스크를 되돌리기 때문에, 여기서 올려 두지
@@ -120,9 +143,44 @@ def init_db() -> None:
         seed(conn)
     _seed_recheck(conn)
     _seed_annual(conn)
+    _repair_txns(conn)
     conn.commit()
     conn.close()
     _MUTE[0] = False
+
+
+def _repair_txns(conn) -> None:
+    """예전 버전이 **빈 칸을 잘못 저장해 둔 거래**를 한 번 바로잡습니다 (2026-12).
+
+    증상
+        3번 화면 표에서 새 줄을 추가하고 금액 칸을 비우면
+        `TypeError: '>' not supported between 'NoneType' and 'int'` 로
+        3·4번 화면이 아예 안 열렸습니다. 부서는 "nan" 으로 찍혔습니다.
+
+    원인
+        판다스 빈 칸 = `NaN` → 파이썬에서 **참(truthy)** 이라 `값 or 0` 을 통과 →
+        SQLite 는 NaN 을 못 담아 **NULL** 로 저장.
+
+    여기서는 이미 들어간 NULL 을 0 으로, "nan" 글자를 빈칸으로 되돌립니다.
+    정상 자료는 건드리지 않고, 몇 건을 고쳤는지 찍습니다.
+    """
+    bad = ("nan", "NaN", "NAN", "none", "None", "<NA>", "NaT")
+    ph = ",".join("?" * len(bad))
+    n = 0
+    for col in ("amount_in", "amount_out"):
+        n += conn.execute(
+            f"UPDATE transactions SET {col}=0 WHERE {col} IS NULL").rowcount
+    for col in ("dept", "txn_date", "counterpart", "memo", "tag", "source"):
+        n += conn.execute(
+            f"UPDATE transactions SET {col}='' "
+            f"WHERE {col} IS NULL OR {col} IN ({ph})", bad).rowcount
+    n += conn.execute(
+        "UPDATE transactions SET currency='KRW' "
+        f"WHERE currency IS NULL OR currency='' OR currency IN ({ph})", bad).rowcount
+    n += conn.execute(
+        "UPDATE transactions SET excluded=0 WHERE excluded IS NULL").rowcount
+    if n:
+        print(f"[data_store] 빈 칸이 잘못 저장돼 있던 거래 {n}곳을 바로잡았습니다.")
 
 
 def _seed_annual(conn) -> None:
@@ -174,11 +232,12 @@ class Txn:
 
     @property
     def direction(self) -> str:
-        return "in" if self.amount_in > 0 else "out"
+        return "in" if clean_num(self.amount_in) > 0 else "out"
 
     @property
     def amount(self) -> float:
-        return self.amount_in if self.amount_in > 0 else self.amount_out
+        a_in = clean_num(self.amount_in)
+        return a_in if a_in > 0 else clean_num(self.amount_out)
 
 
 def save_transactions(txns: list[Txn]) -> int:
@@ -190,8 +249,11 @@ def save_transactions(txns: list[Txn]) -> int:
                (period, kind, dept, txn_date, counterpart, memo, tag, currency,
                 amount_in, amount_out, source, excluded)
                VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
-            (t.period, t.kind, t.dept, t.txn_date, t.counterpart, t.memo, t.tag,
-             t.currency, t.amount_in, t.amount_out, t.source, t.excluded),
+            (t.period, t.kind, clean_text(t.dept), clean_text(t.txn_date),
+             clean_text(t.counterpart), clean_text(t.memo), clean_text(t.tag),
+             clean_text(t.currency) or "KRW",
+             clean_num(t.amount_in), clean_num(t.amount_out),
+             t.source, int(clean_num(t.excluded))),
         )
     conn.commit()
     conn.close()
@@ -210,12 +272,45 @@ def load_transactions(period: str, kind: str | None = None,
         q += " AND excluded=0"
     rows = conn.execute(q + " ORDER BY id", args).fetchall()
     conn.close()
-    return [Txn(**{k: r[k] for k in r.keys() if k != "created_at"}) for r in rows]
+    return [_row_to_txn(r) for r in rows]
+
+
+# 글자 칸 / 숫자 칸 (DB 에 이미 들어가 버린 NULL·"nan" 도 여기서 걸러집니다)
+_TXN_TEXT = ("period", "kind", "dept", "txn_date", "counterpart", "memo",
+             "tag", "currency", "source")
+_TXN_NUM = ("amount_in", "amount_out")
+
+
+def _row_to_txn(r) -> Txn:
+    """DB 한 줄 → Txn. **이미 저장돼 버린 빈 값도 안전하게** 읽습니다.
+
+    예전 버전이 금액을 NULL 로, 부서를 "nan" 으로 저장해 둔 줄이 있어서,
+    불러올 때 0 과 빈칸으로 바로잡습니다 (화면이 안 열리던 원인).
+    """
+    d = {}
+    for k in r.keys():
+        if k == "created_at":
+            continue
+        if k in _TXN_TEXT:
+            d[k] = clean_text(r[k])
+        elif k in _TXN_NUM:
+            d[k] = clean_num(r[k])
+        else:
+            d[k] = r[k]
+    d["currency"] = d.get("currency") or "KRW"
+    d["excluded"] = int(clean_num(d.get("excluded")))
+    return Txn(**d)
 
 
 def update_transaction(txn_id: int, **fields) -> None:
     if not fields:
         return
+    # 빈 칸(NaN)을 그대로 넣으면 SQLite 에 NULL 로 들어가 화면이 깨집니다.
+    for k in list(fields):
+        if k in _TXN_NUM or k == "excluded":
+            fields[k] = clean_num(fields[k])
+        elif k in _TXN_TEXT:
+            fields[k] = clean_text(fields[k])
     conn = connect()
     sets = ", ".join(f"{k}=?" for k in fields)
     conn.execute(f"UPDATE transactions SET {sets} WHERE id=?",
@@ -269,7 +364,11 @@ def dept_counts(period: str, kind: str) -> dict[str, int]:
         "SELECT dept, COUNT(*) AS n FROM transactions WHERE period=? AND kind=? GROUP BY dept",
         (period, kind)).fetchall()
     conn.close()
-    return {(r["dept"] or "(부서없음)"): r["n"] for r in rows}
+    out: dict[str, int] = {}
+    for r in rows:
+        out[clean_text(r["dept"]) or "(부서없음)"] = \
+            out.get(clean_text(r["dept"]) or "(부서없음)", 0) + r["n"]
+    return out
 
 
 # ── 태그 사전 ─────────────────────────────────────────────────────

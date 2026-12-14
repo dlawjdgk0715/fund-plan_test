@@ -6,8 +6,9 @@ import pandas as pd
 import streamlit as st
 
 from core.nav import apply_nav
-from core.data_store import (Txn, clear_period_dept, delete_transaction, dept_counts,
-                             init_db, load_fund_balance, load_tags, load_transactions,
+from core.data_store import (Txn, clean_num, clean_text, clear_period_dept,
+                             delete_transaction, dept_counts, init_db,
+                             load_fund_balance, load_tags, load_transactions,
                              previous_period, save_transactions, update_transaction)
 from core.engine import DISPLAY, aggregate, validate
 from core.period import fmt, next_period
@@ -210,23 +211,33 @@ edited = st.data_editor(
 c1, c2 = st.columns(2)
 with c1:
     if st.button("표에서 고친 내용 저장", type="primary"):
+        n_new = n_skip = 0
         for _, r in edited.iterrows():
             if pd.isna(r.get("id")):
+                # 실수로 생긴 **완전히 빈 줄**은 저장하지 않습니다.
+                # (표 맨 아래를 한 번 눌렀다 만 경우 0원짜리 유령 거래가 생깁니다)
+                if not any((clean_text(r.get(c)) for c in ("거래처", "적요", "계정과목"))) \
+                        and clean_num(r.get("입금")) == 0 and clean_num(r.get("출금")) == 0:
+                    n_skip += 1
+                    continue
+                n_new += 1
                 save_transactions([Txn(
-                    period=period, kind=kind_key, dept=str(r.get("부서") or ""),
-                    txn_date=str(r.get("일자") or ""),
-                    counterpart=str(r.get("거래처") or ""), memo=str(r.get("적요") or ""),
-                    tag=str(r.get("계정과목") or ""), currency=str(r.get("통화") or "KRW"),
-                    amount_in=float(r.get("입금") or 0), amount_out=float(r.get("출금") or 0),
+                    period=period, kind=kind_key, dept=clean_text(r.get("부서")),
+                    txn_date=clean_text(r.get("일자")),
+                    counterpart=clean_text(r.get("거래처")), memo=clean_text(r.get("적요")),
+                    tag=clean_text(r.get("계정과목")),
+                    currency=clean_text(r.get("통화")) or "KRW",
+                    amount_in=clean_num(r.get("입금")), amount_out=clean_num(r.get("출금")),
                     source="manual", excluded=int(bool(r.get("제외"))),
                 )])
             else:
                 update_transaction(
-                    int(r["id"]), dept=str(r.get("부서") or ""),
-                    txn_date=str(r.get("일자") or ""),
-                    counterpart=str(r.get("거래처") or ""), memo=str(r.get("적요") or ""),
-                    tag=str(r.get("계정과목") or ""), currency=str(r.get("통화") or "KRW"),
-                    amount_in=float(r.get("입금") or 0), amount_out=float(r.get("출금") or 0),
+                    int(r["id"]), dept=clean_text(r.get("부서")),
+                    txn_date=clean_text(r.get("일자")),
+                    counterpart=clean_text(r.get("거래처")), memo=clean_text(r.get("적요")),
+                    tag=clean_text(r.get("계정과목")),
+                    currency=clean_text(r.get("통화")) or "KRW",
+                    amount_in=clean_num(r.get("입금")), amount_out=clean_num(r.get("출금")),
                     excluded=int(bool(r.get("제외"))),
                 )
         # 표에서 지운 행은 DB에서도 삭제
@@ -234,7 +245,10 @@ with c1:
         for t in txns:
             if t.id not in left:
                 delete_transaction(t.id)
-        st.success("저장했습니다.")
+        msg = "저장했습니다." + (f" 새로 추가 {n_new}건." if n_new else "")
+        if n_skip:
+            msg += f" 빈 줄 {n_skip}개는 건너뛰었습니다."
+        st.success(msg)
         st.rerun()
 
 with c2:

@@ -4,6 +4,53 @@
 
 ---
 
+## 2026-12-14 (17차) — 표에 새 줄을 추가하면 3·4번 화면이 안 열리던 문제
+
+**증상** — 3번 화면 표에서 파일로 안 올라온 지출을 **직접 추가**하고 저장하면
+
+```
+TypeError: '>' not supported between instances of 'NoneType' and 'int'
+   core/data_store.py, in amount
+   return self.amount_in if self.amount_in > 0 else self.amount_out
+```
+
+3·4번 화면이 **통째로 안 열렸습니다.** 부서 집계에는 `nan 1건` 이 찍혔습니다.
+
+### 원인 — 빈 칸이 세 번 모양을 바꿉니다
+
+| 단계 | 값 |
+|---|---|
+| 표에서 금액 칸을 비움 | 판다스 `NaN` |
+| `float(값 or 0)` | **`NaN`** ← 파이썬에서 **NaN 은 참(truthy)** 이라 `or 0` 을 그냥 통과 |
+| SQLite 에 저장 | **`NULL`** ← SQLite 는 NaN 을 담지 못함 |
+| 다시 읽기 | `None` → `None > 0` → **TypeError** |
+
+글자 칸도 같은 경로로 `str(NaN)` = **`"nan"`** 이 되어 부서명에 들어갔습니다.
+(2026-08 에 비고에서 고쳤던 `nan` 문제와 **뿌리가 같습니다** — 그때는 비고 한 곳만 막았습니다)
+
+### 고친 것 — 3겹
+
+| 겹 | 내용 |
+|---|---|
+| **① 저장 전** | 3번 화면이 `clean_num` / `clean_text` 로 거릅니다. `float(... or 0)` 전부 제거 |
+| **② DB 입출력** | `save_transactions`·`update_transaction` 이 쓰기 전에, `load_transactions` 가 읽을 때 한 번 더 거릅니다 |
+| **③ 이미 저장된 것** | `_repair_txns` 가 시작할 때 **한 번** NULL→0, `"nan"`→빈칸 으로 바로잡습니다 (정상 자료는 안 건드림) |
+
+`Txn.amount` / `Txn.direction` 도 값이 None 이어도 안 터지게 바꿨습니다.
+
+### 덤 — 유령 거래 방지
+
+표 맨 아래를 눌렀다 말면 **완전히 빈 줄**이 0원짜리 거래로 저장됐습니다.
+이제 건너뛰고 `"빈 줄 N개는 건너뛰었습니다"` 라고 알려줍니다.
+
+### 검증
+
+`tests/test_store.py` 7항목 추가 (전체 30항목). NaN 사슬을 **실제로 재현**해서 검사합니다
+— `NaN or 0` 이 NaN 인 것, SQLite 가 NULL 로 담는 것, 그 줄을 읽어도 3·4번 화면이
+열리는 것, 시작 시 수리되는 것, `float(r.get(` 가 코드에 남아 있지 않은 것.
+
+---
+
 ## 2026-11-10 (15차) — 웹에서도 자료가 남습니다 + 연간 시트 8·9월 복구
 
 ### 무엇이 잘못됐었나
